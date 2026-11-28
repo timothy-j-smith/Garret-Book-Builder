@@ -218,6 +218,15 @@ pub fn exports_dir(data_home: &Path) -> PathBuf {
     data_home.join(APP_DIR).join("exports")
 }
 
+/// Only application storage gets private modes; operator overrides keep defaults.
+pub(crate) fn create_export_dir(data_home: &Path, dir: &Path) -> std::io::Result<()> {
+    if dir.starts_with(data_home.join(APP_DIR)) {
+        crate::private_fs::create_dir_all(dir)
+    } else {
+        fs::create_dir_all(dir)
+    }
+}
+
 /// Where the writer drops a Markdown file for import, beside `exports/`.
 pub fn imports_dir(data_home: &Path) -> PathBuf {
     data_home.join(APP_DIR).join("imports")
@@ -324,9 +333,13 @@ pub fn import_name_ok(name: &str) -> bool {
     // check was here as belt and braces and is GONE: on Linux it is unreachable
     // behind the scan above, no input could kill it, and an unfalsifiable guard
     // on a security boundary is worse than none — it invites the reader to
-    // credit it for the refusal. What would make it live is a Windows path
-    // prefix, and this application is Linux-only by scope decision.
+    // credit it for the refusal.
     if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    // On Windows `C:x.md` resolves against another drive's current folder and
+    // `x.md:s` names an alternate stream. Elsewhere `:` is an ordinary character.
+    if cfg!(windows) && name.contains(':') {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -362,7 +375,21 @@ pub fn create_imported(
     rows: &[crate::store::ImportRow<'_>],
     strings: &crate::strings::Strings,
 ) -> Result<ProjectSummary, String> {
-    create_imported_with(library, name, rows, strings, |_| {})
+    create_imported_with(library, name, rows, strings, None, |_| {})
+}
+
+/// `create_imported`, keeping a non-empty DOCX loss report on the new book in
+/// the same transaction that fills it, so the report cannot be lost between
+/// the import and its first listing.
+pub(crate) fn create_imported_reporting(
+    library: &Path,
+    name: &str,
+    rows: &[crate::store::ImportRow<'_>],
+    strings: &crate::strings::Strings,
+    losses: &crate::docx_import::Losses,
+) -> Result<ProjectSummary, String> {
+    let report = (*losses != crate::docx_import::Losses::default()).then_some(losses);
+    create_imported_with(library, name, rows, strings, report, |_| {})
 }
 
 pub(crate) fn create_imported_package(
@@ -389,10 +416,17 @@ fn create_imported_with(
     name: &str,
     rows: &[crate::store::ImportRow<'_>],
     strings: &crate::strings::Strings,
+    losses: Option<&crate::docx_import::Losses>,
     before_create: impl FnOnce(&Path),
 ) -> Result<ProjectSummary, String> {
     crate::store::document_format::validate_import(rows).map_err(|e| e.to_string())?;
     create_book_with(library, name, before_create, |store, path| {
+        if let Some(losses) = losses {
+            let report = serde_json::to_string(losses).map_err(|e| e.to_string())?;
+            store
+                .set_meta(crate::core_constants::IMPORT_LOSSES_KEY, &report)
+                .map_err(|e| format!("{}: cannot keep the import report: {e}", path.display()))?;
+        }
         store.import_tree(rows).map(|_| ()).map_err(|e| {
             format!(
                 "{}: cannot write the imported manuscript: {e}",
@@ -602,6 +636,11 @@ pub struct ProjectSummary {
     pub missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_warning: Option<crate::book_registration::Warning>,
+    /// What a DOCX import could not carry into this book, kept so the writer
+    /// can read the report again. Absent for every other book, and for a row
+    /// that no longer parses: a damaged report must not make a book unopenable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_losses: Option<crate::docx_import::Losses>,
 }
 
 /// 0 rather than an error: an unreadable mtime costs the list its ordering, not
@@ -634,14 +673,22 @@ pub(crate) fn summarize(path: &Path) -> ProjectSummary {
     // open_readonly, never open: `open` creates schema v1 on a blank file, so
     // listing a library with `open` would WRITE to every file it looked at and
     // leave -wal/-shm beside them. A listing must not modify what it lists.
+    let mut import_losses = None;
     let (name, error) = match Store::open_readonly(path) {
-        Ok(store) => match store.get_meta(NAME_KEY) {
-            Ok(Some(n)) if !n.is_empty() => (n, None),
-            // Opened fine, just has no name: a project from before names were
-            // recorded. The file stem is a true answer, not an error.
-            Ok(_) => (stem, None),
-            Err(e) => (stem, Some(e.to_string())),
-        },
+        Ok(store) => {
+            import_losses = store
+                .get_meta(crate::core_constants::IMPORT_LOSSES_KEY)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            match store.get_meta(NAME_KEY) {
+                Ok(Some(n)) if !n.is_empty() => (n, None),
+                // Opened fine, just has no name: a project from before names were
+                // recorded. The file stem is a true answer, not an error.
+                Ok(_) => (stem, None),
+                Err(e) => (stem, Some(e.to_string())),
+            }
+        }
         Err(e) => (stem, Some(e.to_string())),
     };
     ProjectSummary {
@@ -652,6 +699,7 @@ pub(crate) fn summarize(path: &Path) -> ProjectSummary {
         // Lookup errors do not establish absence; the read error stays visible.
         missing: book_is_missing(path).unwrap_or(false),
         registration_warning: None,
+        import_losses,
     }
 }
 
@@ -1124,7 +1172,7 @@ fn create_book_with_cleanup(
 ) -> Result<ProjectSummary, String> {
     let slug = slugify(name)
         .ok_or_else(|| format!("\"{name}\" has no characters that can name a file"))?;
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    crate::private_fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut path = dir.join(format!("{slug}.db"));
     if path.exists() {
         return Err(format!(
@@ -1363,7 +1411,7 @@ fn restore_point_impl(
         .and_then(|store| store.validate_retained_formats())
         .map_err(|e| e.to_string())?;
 
-    fs::create_dir_all(library).map_err(|e| format!("cannot create {}: {e}", library.display()))?;
+    crate::private_fs::create_dir_all(library).map_err(|e| format!("cannot create {}: {e}", library.display()))?;
     // A sidecar occupies a name even when its database is missing. Claim only
     // a free name, then recheck before using any reserved destination.
     let mut ordinal: u32 = 1;
@@ -1378,7 +1426,7 @@ fn restore_point_impl(
             }
             Err(e) => return Err(format!("{}: {e}", candidate.display())),
         }
-        match fs::OpenOptions::new()
+        match crate::private_fs::file_options()
             .write(true)
             .create_new(true)
             .open(&candidate)
@@ -1462,7 +1510,7 @@ fn restore_point_impl(
                 .map_err(|e| format!("cannot prepare the restored database: {e}"))?,
         );
         let staged = stage.as_ref().unwrap().path().join("project.db");
-        fs::File::create(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+        crate::private_fs::file_options().write(true).create_new(true).open(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
         copy(&source_db, &staged)?;
         Store::open_readonly(&staged)
             .and_then(|store| store.validate_retained_formats())
@@ -2863,7 +2911,7 @@ fn write_settings_with(data_home: &Path, s: &Settings, home: Option<&Path>) -> R
     let dir = path
         .parent()
         .ok_or_else(|| format!("{}: no parent directory", path.display()))?;
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    crate::private_fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let contracted;
     let to_write: &Settings = match home {
         Some(home) => {
@@ -2876,7 +2924,12 @@ fn write_settings_with(data_home: &Path, s: &Settings, home: Option<&Path>) -> R
     let tmp = path.with_extension("json.tmp");
     {
         let mut f =
-            fs::File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            crate::private_fs::file_options().write(true).create(true).truncate(true).open(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        if let Ok(existing) = fs::metadata(&path) {
+            f.set_permissions(existing.permissions())
+                .map_err(|e| format!("cannot preserve settings permissions: {e}"))?;
+        }
         f.write_all(&body)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         // Before the rename, or the rename can land while the bytes have not.
@@ -2924,6 +2977,61 @@ mod tests {
         super::create_in(dir, name, &english())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn new_book_and_sqlite_sidecars_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let library = library_dir(home.path());
+        let book = create_in(&library, "Private book").unwrap();
+        let path = Path::new(&book.path);
+        let store = Store::open_existing(path).unwrap();
+        store.set_meta("permission_probe", "written").unwrap();
+        for path in [path.to_path_buf(), path.with_extension("db-wal"), path.with_extension("db-shm")] {
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{}", path.display());
+        }
+        drop(store);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+        Store::open_existing(path).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_application_directories_are_owner_only_and_existing_modes_stay() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let library = library_dir(home.path());
+        create_in(&library, "Private book").unwrap();
+        let exports = exports_dir(home.path());
+        create_export_dir(home.path(), &exports).unwrap();
+        for dir in [&library, &exports, &home.path().join(APP_DIR)] {
+            assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
+        }
+        fs::set_permissions(&library, fs::Permissions::from_mode(0o755)).unwrap();
+        create_in(&library, "Another book").unwrap();
+        assert_eq!(fs::metadata(&library).unwrap().permissions().mode() & 0o777, 0o755);
+        let external = home.path().join("external-exports");
+        create_export_dir(home.path(), &external).unwrap();
+        let control = home.path().join("control");
+        fs::create_dir(&control).unwrap();
+        assert_eq!(fs::metadata(external).unwrap().permissions().mode(), fs::metadata(control).unwrap().permissions().mode());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_settings_are_owner_only_and_updates_preserve_existing_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        update_settings(home.path(), |s| s.theme = Theme::Dark).unwrap();
+        let path = settings_path(home.path());
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        update_settings(home.path(), |s| s.theme = Theme::Light).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(read_settings(home.path()).theme, Theme::Light);
+    }
+
     fn competing_creation_book(path: &Path) -> (Store, Vec<(PathBuf, Vec<u8>)>) {
         let other = Store::open(path).unwrap();
         other.set_meta(NAME_KEY, "Competing manuscript").unwrap();
@@ -2954,7 +3062,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let created = std::cell::Cell::new(false);
         let future = r#"{"type":"doc","content":[{"type":"future"}]}"#;
-        let error = super::create_imported_with(dir.path(), "Book", &[(None, "scene", "Scene", Some(future))], &english(), |_| created.set(true)).unwrap_err();
+        let error = super::create_imported_with(dir.path(), "Book", &[(None, "scene", "Scene", Some(future))], &english(), None, |_| created.set(true)).unwrap_err();
         assert!(error.contains("document format refused"));
         assert!(!created.get());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -2985,6 +3093,7 @@ mod tests {
                     "Book",
                     &[(None, "scene", "Imported scene", Some(crate::test_support::body("Imported prose").as_str()))],
                     &english(),
+                    None,
                     arrive,
                 )
             } else {
@@ -3019,7 +3128,7 @@ mod tests {
             (None, "chapter", "First", None),
             (Some(1usize), "scene", "Invalid parent", None),
         ];
-        let result = super::create_imported_with(dir.path(), "Book", &rows, &english(), |path| {
+        let result = super::create_imported_with(dir.path(), "Book", &rows, &english(), None, |path| {
             let (store, files) = competing_creation_book(path);
             competing = Some(store);
             before = files;
@@ -3125,6 +3234,7 @@ mod tests {
                         "Book",
                         &[(None, "scene", "Imported", Some(crate::test_support::body("Prose").as_str()))],
                         &english(),
+                        None,
                         arrive,
                     )
                 } else {
@@ -3272,6 +3382,9 @@ mod tests {
             ".hidden.docx",
         ] {
             assert!(!import_name_ok(bad), "{bad:?} should be refused");
+        }
+        for colon in ["C:book.md", "book.md:stream.md", "Chapter 1: Start.md"] {
+            assert_eq!(import_name_ok(colon), !cfg!(windows), "{colon:?}");
         }
     }
 
