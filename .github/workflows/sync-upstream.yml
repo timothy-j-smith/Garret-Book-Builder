@@ -2,7 +2,8 @@ name: Sync upstream
 
 # Merge iuliandita/garret develop into this fork.
 # A clean merge keeps files that exist only here, including QUICK-START.md.
-# If the same lines changed on both sides, the job stops and does not push.
+# docs/docs-impact.json always takes the upstream copy. If the same lines
+# changed on both sides in any other file, the job stops and does not push.
 
 on:
   schedule:
@@ -32,9 +33,26 @@ jobs:
           git fetch upstream develop
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git merge upstream/develop --no-edit; then
+          # docs/docs-impact.json is upstream's maintainer receipt file and
+          # changes in most upstream releases. Always take upstream's copy so
+          # it never blocks the sync. Any other overlap still stops the job.
+          AUTO_THEIRS="docs/docs-impact.json"
+          if ! git merge upstream/develop --no-edit; then
+            for f in $AUTO_THEIRS; do
+              if git diff --name-only --diff-filter=U | grep -qx "$f"; then
+                git checkout --theirs -- "$f"
+                git add -- "$f"
+              fi
+            done
+          fi
+          if [ -z "$(git diff --name-only --diff-filter=U)" ] && git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-edit
+          fi
+          if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
             git push origin HEAD:develop
           else
+            echo "Conflicting files:"
+            git diff --name-only --diff-filter=U
             echo "Sync stopped. The same lines changed in this fork and in iuliandita/garret."
             echo "The fork was left unchanged."
             git merge --abort
